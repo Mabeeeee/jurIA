@@ -133,3 +133,90 @@ def test_utilise_la_collection_principale(monkeypatch, faux_modele):
     (appel,) = espion.upserts
     assert appel["ids"] == ["legi_L1"]
     assert appel["embeddings"] == [faux_modele.encode("texte").tolist()]
+
+
+# ---------------------------------------------------------------------------
+# Resynchronisation de toute la base (changement d'environnement PISTE)
+# ---------------------------------------------------------------------------
+
+class FauxClient:
+    """get_article renvoie la reponse configuree par ID et note les appels."""
+
+    def __init__(self, articles):
+        self.articles = articles
+        self.appels = []
+
+    async def get_article(self, article_id):
+        self.appels.append(article_id)
+        return self.articles[article_id]
+
+
+def _peupler(*articles):
+    """articles : (legi_id, texte, num)."""
+    for legi_id, texte, num in articles:
+        synchroniser_article(legi_id, texte, "VIGUEUR",
+                             {"code": "Code civil", "num": num, "url": f"u/{legi_id}"})
+
+
+def _frais(texte, etat="VIGUEUR", num="", **autres):
+    return {"texte": texte, "etat": etat, "num": num, "url": "", **autres}
+
+
+class TestResynchroniserArticles:
+
+    async def test_rapport_et_base_mise_a_jour(self, base):
+        _peupler(("A", "inchange", "1"), ("B", "ancien", "2"), ("C", "abroge", "3"),
+                 ("D", "en panne", "4"))
+        base.collection.add(ids=["pdf_1"], embeddings=[[0.1] * 8], documents=["cours"],
+                            metadatas=[{"source": "cours.pdf"}])
+        client = FauxClient({
+            "A": _frais("inchange"),
+            "B": _frais("nouveau", num="2"),
+            "C": _frais("", etat="ABROGE"),
+            "D": _frais("", etat="", erreur="429 Too Many Requests"),
+        })
+
+        rapport = await legifrance_sync.resynchroniser_articles(client)
+
+        statuts = {e["legi_id"]: e["statut"] for e in rapport}
+        assert statuts == {"A": "verifie", "B": "mis_a_jour", "C": "retire", "D": "erreur"}
+        assert sorted(client.appels) == ["A", "B", "C", "D"]  # le PDF n'est pas concerne
+        restant = base.collection.get(include=["documents"])
+        assert dict(zip(restant["ids"], restant["documents"])) == {
+            "legi_A": "inchange", "legi_B": "nouveau", "legi_D": "en panne", "pdf_1": "cours",
+        }
+        erreur = next(e for e in rapport if e["legi_id"] == "D")
+        assert erreur["detail"] == "429 Too Many Requests"
+        assert next(e for e in rapport if e["legi_id"] == "C")["detail"] == "etat ABROGE"
+
+    async def test_conserve_code_et_url_si_l_api_ne_les_donne_pas(self, base):
+        _peupler(("A", "ancien", "1240"))
+
+        await legifrance_sync.resynchroniser_articles(FauxClient({"A": _frais("nouveau")}))
+
+        meta = base.collection.get(ids=["legi_A"])["metadatas"][0]
+        assert (meta["code"], meta["num"], meta["url"]) == ("Code civil", "1240", "u/A")
+
+    async def test_simulation_n_ecrit_rien(self, base):
+        _peupler(("A", "inchange", "1"), ("B", "ancien", "2"), ("C", "abroge", "3"))
+        avant = base.collection.get(include=["documents", "metadatas"])
+        client = FauxClient({
+            "A": _frais("inchange"), "B": _frais("nouveau"), "C": _frais("", etat="ABROGE"),
+        })
+
+        rapport = await legifrance_sync.resynchroniser_articles(client, simulation=True)
+
+        assert {e["legi_id"]: e["statut"] for e in rapport} == {
+            "A": "verifie", "B": "mis_a_jour", "C": "retire"}
+        assert base.collection.get(include=["documents", "metadatas"]) == avant
+
+    async def test_texte_vide_en_vigueur_traite_comme_erreur(self, base):
+        _peupler(("A", "texte", "1"))
+
+        rapport = await legifrance_sync.resynchroniser_articles(FauxClient({"A": _frais("")}))
+
+        assert rapport[0]["statut"] == "erreur"
+        assert base.collection.get(ids=["legi_A"])["documents"] == ["texte"]
+
+    async def test_base_sans_article_legifrance(self, base):
+        assert await legifrance_sync.resynchroniser_articles(FauxClient({})) == []

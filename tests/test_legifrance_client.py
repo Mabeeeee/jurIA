@@ -14,6 +14,7 @@ import pytest
 from juria.ingestion import legifrance_client
 from juria.ingestion.legifrance_client import (
     LegifranceClient,
+    LegifranceIndisponible,
     ResultatLegifrance,
     formater_contexte_legifrance,
     get_legifrance_client,
@@ -53,6 +54,8 @@ class FauxPiste:
             raise reponse
         if isinstance(reponse, int):
             return httpx.Response(reponse, json={"error": "simulee"})
+        if isinstance(reponse, httpx.Response):
+            return reponse
         return httpx.Response(200, json=reponse)
 
     def appels(self, chemin):
@@ -65,6 +68,18 @@ class FauxPiste:
 @pytest.fixture
 def piste():
     return FauxPiste()
+
+
+@pytest.fixture(autouse=True)
+def pauses(monkeypatch):
+    """Remplace asyncio.sleep : pas d'attente reelle, durees enregistrees."""
+    durees = []
+
+    async def faux_sleep(duree):
+        durees.append(duree)
+
+    monkeypatch.setattr(legifrance_client.asyncio, "sleep", faux_sleep)
+    return durees
 
 
 @pytest.fixture
@@ -199,12 +214,99 @@ class TestAuthentification:
         assert await client._api_post("/search", {}) == {"ok": True}
         assert len(piste.appels("/token")) == 2  # token jete puis redemande
 
+    @pytest.mark.parametrize("code", [400, 401])
+    async def test_token_refuse_logue_une_erreur_explicite(self, client, piste, caplog, code):
+        piste.repondre("/token", code)
+
+        with caplog.at_level(logging.ERROR, logger=legifrance_client.__name__):
+            with pytest.raises(httpx.HTTPStatusError):
+                await client._api_post("/search", {})
+
+        assert "Authentification PISTE refusee" in caplog.text
+        assert "LEGIFRANCE_CLIENT_SECRET" in caplog.text
+        assert piste.appels("/search") == []
+
+    async def test_token_503_retente(self, client, piste):
+        piste.repondre("/token", 503, {"access_token": "tokB", "expires_in": 3600})
+        piste.repondre("/search", {})
+
+        await client._api_post("/search", {})
+
+        assert piste.appels("/search")[0].headers["Authorization"] == "Bearer tokB"
+
     async def test_deux_401_consecutifs_levent_une_erreur(self, client, piste):
         piste.repondre("/search", 401, 401)
 
         with pytest.raises(httpx.HTTPStatusError):
             await client._api_post("/search", {})
         assert len(piste.appels("/search")) == 2  # pas de boucle infinie
+
+
+# ---------------------------------------------------------------------------
+# Erreurs transitoires (quota, passerelle, timeout)
+# ---------------------------------------------------------------------------
+
+class TestErreursTransitoires:
+
+    @pytest.mark.parametrize("code", [429, 502, 503, 504])
+    async def test_nouvel_essai_unique_puis_succes(self, client, piste, pauses, code):
+        piste.repondre("/search", code, {"ok": True})
+
+        assert await client._api_post("/search", {}) == {"ok": True}
+        assert len(piste.appels("/search")) == 2
+        assert pauses == [1.0]
+
+    async def test_deux_429_consecutifs_levent_une_erreur(self, client, piste):
+        piste.repondre("/search", 429, 429)
+
+        with pytest.raises(httpx.HTTPStatusError):
+            await client._api_post("/search", {})
+        assert len(piste.appels("/search")) == 2  # pas de boucle
+
+    async def test_retry_after_respecte_et_borne(self, client, piste, pauses):
+        piste.repondre("/search",
+                       httpx.Response(429, headers={"Retry-After": "2"}), {},
+                       httpx.Response(429, headers={"Retry-After": "120"}), {})
+
+        await client._api_post("/search", {})
+        await client._api_post("/search", {})
+
+        assert pauses == [2.0, 5.0]
+
+    async def test_retry_after_non_numerique_ignore(self, client, piste, pauses):
+        piste.repondre("/search",
+                       httpx.Response(503, headers={"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}),
+                       {})
+
+        await client._api_post("/search", {})
+
+        assert pauses == [1.0]
+
+    async def test_timeout_puis_succes(self, client, piste, pauses):
+        piste.repondre("/search", httpx.ReadTimeout("lent"), {"ok": True})
+
+        assert await client._api_post("/search", {}) == {"ok": True}
+        assert pauses == [1.0]
+
+    async def test_500_non_retente(self, client, piste, pauses):
+        piste.repondre("/search", 500)
+
+        with pytest.raises(httpx.HTTPStatusError):
+            await client._api_post("/search", {})
+        assert pauses == []
+
+    async def test_search_429_puis_succes_transparent(self, client, piste):
+        piste.repondre("/search", 429,
+                       {"results": [_resultat_search("Code civil", _extrait("L1"))]})
+
+        assert [r["id"] for r in await client.search("bail")] == ["L1"]
+
+    async def test_get_article_quota_persistant_renvoie_erreur(self, client, piste):
+        piste.repondre("/consult/getArticle", 429, 429)
+
+        article = await client.get_article("L1")
+
+        assert "429" in article["erreur"]
 
 
 # ---------------------------------------------------------------------------
@@ -271,19 +373,23 @@ class TestSearch:
 
         assert len(piste.corps("/search")["recherche"]["filtres"]) == 1
 
-    async def test_erreur_500_renvoie_liste_vide_et_warning(self, client, piste, caplog):
+    async def test_erreur_500_leve_indisponible_et_warning(self, client, piste, caplog):
         piste.repondre("/search", 500)
 
         with caplog.at_level(logging.WARNING, logger=legifrance_client.__name__):
-            assert await client.search("dol") == []
+            with pytest.raises(LegifranceIndisponible, match="500"):
+                await client.search("dol")
 
         assert "echoue" in caplog.text
-        assert len(piste.appels("/search")) == 1  # pas de 2e strategie apres une erreur
+        # Un 500 n'est pas retente (corps invalide possible) et pas de 2e strategie
+        assert len(piste.appels("/search")) == 1
 
-    async def test_erreur_reseau_renvoie_liste_vide(self, client, piste):
-        piste.repondre("/search", httpx.ConnectTimeout("timeout"))
+    async def test_erreur_reseau_persistante_leve_indisponible(self, client, piste):
+        piste.repondre("/search", httpx.ConnectTimeout("timeout"), httpx.ConnectTimeout("timeout"))
 
-        assert await client.search("dol") == []
+        with pytest.raises(LegifranceIndisponible, match="timeout"):
+            await client.search("dol")
+        assert len(piste.appels("/search")) == 2  # un seul nouvel essai
 
 
 # ---------------------------------------------------------------------------
@@ -335,6 +441,46 @@ class TestGetArticle:
         article = await LegifranceClient().get_article("L1")
 
         assert article == {"texte": "", "etat": "", "num": "", "url": ""}
+
+
+# ---------------------------------------------------------------------------
+# Environnement PISTE
+# ---------------------------------------------------------------------------
+
+class TestEnvironnement:
+
+    def test_production_par_defaut(self, monkeypatch):
+        monkeypatch.delenv("PISTE_OAUTH_URL", raising=False)
+        monkeypatch.delenv("PISTE_API_BASE", raising=False)
+
+        c = LegifranceClient()
+
+        assert c._oauth_url == "https://oauth.piste.gouv.fr/api/oauth/token"
+        assert c._api_base == "https://api.piste.gouv.fr/dila/legifrance/lf-engine-app"
+        assert c.environnement == "prod"
+
+    def test_sandbox_si_urls_surchargees(self, monkeypatch):
+        monkeypatch.setenv("PISTE_OAUTH_URL", "https://sandbox-oauth.piste.gouv.fr/api/oauth/token")
+
+        assert LegifranceClient().environnement == "sandbox"
+
+    def test_url_personnalisee(self, client):
+        assert client.environnement == "personnalise"
+
+    async def test_environnement_logue_une_seule_fois_en_warning_hors_prod(
+            self, client, piste, caplog):
+        piste.repondre("/search", {}, {})
+        client._token_expires_at = 0  # force un 2e token
+
+        with caplog.at_level(logging.INFO, logger=legifrance_client.__name__):
+            await client._api_post("/search", {})
+            client._token_expires_at = 0
+            await client._api_post("/search", {})
+
+        logs = [r for r in caplog.records if "environnement PISTE" in r.message]
+        assert len(logs) == 1
+        assert logs[0].levelno == logging.WARNING
+        assert "personnalise" in logs[0].message
 
 
 # ---------------------------------------------------------------------------
