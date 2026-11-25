@@ -49,6 +49,14 @@ else:
 # Tool execution
 # ---------------------------------------------------------------------------
 
+# Renvoye au LLM quand l'API Legifrance echoue : a ne pas confondre avec
+# une recherche sans resultat (voir la consigne dans SYSTEM_PROMPT).
+LEGIFRANCE_INDISPONIBLE = (
+    "LEGIFRANCE_INDISPONIBLE : l'API Legifrance n'a pas pu repondre "
+    "(erreur technique, pas une absence de resultat)."
+)
+
+
 def _citer(texte: str, max_len: int = 60) -> str:
     """Mots-cles entre guillemets pour le libelle d'un Step, tronques si besoin."""
     texte = " ".join(str(texte).split())
@@ -68,7 +76,7 @@ async def _executer_outil(nom: str, arguments: dict) -> str:
     """
     from juria.rag.query_engine import rechercher, rechercher_docs_utilisateur, formater_contexte
     from juria.rag.callbacks import formater_sources
-    from juria.ingestion.legifrance_client import get_legifrance_client
+    from juria.ingestion.legifrance_client import get_legifrance_client, LegifranceIndisponible
     from juria.ingestion.legifrance_sync import synchroniser_article
 
     if nom == "rechercher_base_documentaire":
@@ -105,7 +113,12 @@ async def _executer_outil(nom: str, arguments: dict) -> str:
             type="tool", icon="scale", show_input=False,
         ) as step:
             client = get_legifrance_client()
-            resultats = await client.search(mots_cles, nom_code=nom_code)
+            try:
+                resultats = await client.search(mots_cles, nom_code=nom_code)
+            except LegifranceIndisponible as exc:
+                step.name = f"Légifrance indisponible pour {_citer(mots_cles)}"
+                step.output = f"Erreur API : {exc}"
+                return LEGIFRANCE_INDISPONIBLE
             step.name = f"Légifrance : {len(resultats)} article(s) pour {_citer(mots_cles)}"
             step.output = "\n".join(
                 f"- [{r.get('code', '')} — art. {r.get('num', '')}]"
@@ -137,7 +150,8 @@ async def _executer_outil(nom: str, arguments: dict) -> str:
             if article.get("erreur"):
                 step.name = f"Article {article_id} indisponible sur Légifrance"
                 step.output = f"Erreur API : {article['erreur']}"
-                return f"Erreur lors de la recuperation de l'article {article_id} : {article['erreur']}"
+                return (f"{LEGIFRANCE_INDISPONIBLE} Article concerne : {article_id} "
+                        f"(erreur : {article['erreur']}).")
 
             texte = article.get("texte", "")
             etat = article.get("etat", "")

@@ -53,3 +53,8 @@ def test_marqueurs_produits_par_le_code_connus_du_prompt(marqueur):
     # formater_contexte et synchroniser_article produisent ces marqueurs :
     # le prompt doit expliquer au LLM comment reagir
     assert marqueur in prompts.SYSTEM_PROMPT
+
+
+def test_prompt_explique_le_marqueur_legifrance_indisponible():
+    from juria import chat
+    assert chat.LEGIFRANCE_INDISPONIBLE.split(" ")[0] in prompts.SYSTEM_PROMPT

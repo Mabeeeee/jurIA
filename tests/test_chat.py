@@ -156,9 +156,12 @@ class FauxLegifrance:
         self.resultats = resultats or []
         self.article = article or {}
         self.recherches = []
+        self.erreur = None  # Exception a lever par search()
 
     async def search(self, mots_cles, nom_code=None):
         self.recherches.append((mots_cles, nom_code))
+        if self.erreur:
+            raise self.erreur
         return self.resultats
 
     async def get_article(self, article_id):
@@ -228,6 +231,17 @@ class TestOutilsLegifrance:
 
         assert faux_cl.steps[0].name == "Article 12 (modifie mort ne)"
 
+    async def test_search_legifrance_indisponible(self, faux_cl, legifrance):
+        legifrance.erreur = legifrance_client.LegifranceIndisponible("429 Too Many Requests")
+
+        reponse = await chat._executer_outil("search_legifrance", {"mots_cles": "bail"})
+
+        # Marqueur distinct de "aucun article" : le LLM ne doit pas conclure a l'absence de texte
+        assert reponse == chat.LEGIFRANCE_INDISPONIBLE
+        (step,) = faux_cl.steps
+        assert step.name == "Légifrance indisponible pour « bail »"
+        assert "429" in step.output
+
     async def test_get_article_erreur_api(self, faux_cl, legifrance, monkeypatch):
         legifrance.article = {"texte": "", "erreur": "500 Server Error"}
         syncs = []
@@ -236,7 +250,8 @@ class TestOutilsLegifrance:
 
         reponse = await chat._executer_outil("get_article_legifrance", {"article_id": "L1"})
 
-        assert reponse == "Erreur lors de la recuperation de l'article L1 : 500 Server Error"
+        assert reponse.startswith(chat.LEGIFRANCE_INDISPONIBLE)
+        assert "L1" in reponse and "500 Server Error" in reponse
         assert syncs == []  # rien n'est synchronise en cas d'erreur
         assert faux_cl.steps[0].name == "Article L1 indisponible sur Légifrance"
 
