@@ -180,9 +180,4 @@ Le pipeline `getArticle` → sync ChromaDB → re-verification est **fonctionnel
 
 ### Passage en production PISTE
 
-Le pipeline complet fonctionne sur la sandbox. Pour passer en prod, il suffit de mettre a jour les URLs dans `.env` :
-
-```
-PISTE_OAUTH_URL=https://oauth.piste.gouv.fr/api/oauth/token
-PISTE_API_BASE=https://api.piste.gouv.fr/dila/legifrance/lf-engine-app
-```
+Fait (2026-11) : la production est desormais l'environnement par defaut (`_DEFAULT_OAUTH_URL` / `_DEFAULT_API_BASE`), la sandbox reste accessible en surchargeant `PISTE_OAUTH_URL` / `PISTE_API_BASE`. Voir la section « Obtenir un acces Legifrance » du README (scripts `check_piste.py` et `resync_legifrance.py`, gestion des erreurs transitoires, marqueur `LEGIFRANCE_INDISPONIBLE`).

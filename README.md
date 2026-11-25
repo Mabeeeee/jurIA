@@ -84,8 +84,10 @@ Etudiant : « Que dit le Code civil sur la responsabilite du fait des choses ? �
 
 ### Robustesse
 
-- **Erreurs API** : une erreur Legifrance (500, timeout...) est loguee en warning ; le LLM recoit « aucun article trouve » ou un message d'erreur et continue sa reponse sans planter.
-- **Token OAuth2** : mis en cache, renouvele 60 s avant expiration, un seul retry automatique sur 401.
+- **Erreurs transitoires** : quota depasse (429), passerelle indisponible (502/503/504), timeout ou erreur de connexion → un seul nouvel essai apres 1 s (ou le `Retry-After` de l'API, borne a 5 s). Un 500 n'est pas retente (souvent un corps de requete invalide, voir plus bas).
+- **Panne ≠ absence de resultat** : si l'API echoue malgre tout, l'outil renvoie le marqueur `LEGIFRANCE_INDISPONIBLE` au lieu de « aucun article trouve ». Le prompt systeme interdit alors au LLM de conclure qu'aucun texte n'existe : il previent l'etudiant et repond avec la base locale.
+- **Token OAuth2** : mis en cache, renouvele 60 s avant expiration, un seul retry automatique sur 401. Un refus du token (400/401/403, mauvais identifiants ou application d'un autre environnement) est logue en `ERROR` avec un message explicite.
+- **Environnement visible** : au premier appel, l'environnement PISTE vise est logue (`INFO` en prod, `WARNING` en sandbox ou URL personnalisee).
 - **Appels bloquants** : les recherches ChromaDB et l'encodage Solon sont synchrones ; ils passent par `cl.make_async` pour ne pas geler l'interface.
 
 ## Stack technique
@@ -114,8 +116,8 @@ jurIA/
 │   ├── user_docs.py                # Upload et indexation de documents utilisateur
 │   ├── config.py                   # Embeddings, parametres RAG (top_k, seuil, fraicheur, chunking)
 │   ├── ingestion/
-│   │   ├── legifrance_client.py    # Client API PISTE : OAuth2, search, getArticle
-│   │   ├── legifrance_sync.py      # Synchronisation des articles Legifrance dans ChromaDB
+│   │   ├── legifrance_client.py    # Client API PISTE : OAuth2, search, getArticle, retry
+│   │   ├── legifrance_sync.py      # Synchronisation / resynchronisation des articles Legifrance
 │   │   ├── chunking.py             # Decoupage hierarchique des textes de loi
 │   │   └── build_index.py          # Script d'indexation de PDF dans ChromaDB
 │   └── rag/
@@ -128,7 +130,9 @@ jurIA/
 │   └── idea.svg                    # Icone des starters
 │
 ├── scripts/
-│   └── create_user.py              # CLI pour creer un compte utilisateur
+│   ├── create_user.py              # CLI pour creer un compte utilisateur
+│   ├── check_piste.py              # Verifie la connexion a l'API Legifrance configuree
+│   └── resync_legifrance.py        # Re-verifie tous les articles Legifrance de ChromaDB
 │
 ├── data/
 │   ├── juria_app.db                # Base SQLite (threads, steps, users)
@@ -210,23 +214,36 @@ cp .env.example .env
 | `OLLAMA_BASE_URL` | URL de l'API Ollama | Non (defaut : `http://localhost:11434/v1`) |
 | `LEGIFRANCE_CLIENT_ID` | Identifiant de l'application PISTE | Oui pour le fallback Legifrance |
 | `LEGIFRANCE_CLIENT_SECRET` | Secret de l'application PISTE | Oui pour le fallback Legifrance |
-| `PISTE_OAUTH_URL` | URL OAuth PISTE | Non (defaut : sandbox) |
-| `PISTE_API_BASE` | URL de base de l'API Legifrance | Non (defaut : sandbox) |
+| `PISTE_OAUTH_URL` | URL OAuth PISTE | Non (defaut : production) |
+| `PISTE_API_BASE` | URL de base de l'API Legifrance | Non (defaut : production) |
 
 Sans identifiants Legifrance, les outils `search_legifrance` / `get_article_legifrance` renvoient simplement aucun resultat : l'agent fonctionne avec la base locale seule.
 
 ### Obtenir un acces Legifrance
 
-1. Creer un compte sur [piste.gouv.fr](https://piste.gouv.fr) et une application.
+1. Creer un compte sur [piste.gouv.fr](https://piste.gouv.fr) et une application en environnement **production**.
 2. Souscrire a l'API « Legifrance » et accepter ses CGU.
-3. Reporter l'identifiant et le secret OAuth de l'application dans `.env`.
+3. Reporter l'identifiant et le secret OAuth de l'application dans `.env` (`LEGIFRANCE_CLIENT_ID`, `LEGIFRANCE_CLIENT_SECRET`).
+4. Verifier la connexion :
 
-Par defaut, jurIA utilise la **sandbox** PISTE. Pour passer en production :
+```bash
+python scripts/check_piste.py
+```
 
+Le script affiche l'environnement vise, puis enchaine token OAuth → recherche (« responsabilite fait des choses », Code civil) → lecture de l'article 1242. Il sort en code 1 au premier echec. Il est utile parce que l'application, elle, masque les erreurs Legifrance a l'utilisateur.
+
+jurIA utilise la **production** PISTE par defaut, en developpement comme une fois deploye : l'API est en lecture seule et les quotas (20 requetes/s, 500 000/jour) sont tres au-dessus de l'usage (les outils s'executent un par un, une dizaine d'appels au plus par question). Les identifiants sandbox ne fonctionnent pas en production (le token est refuse en 400). Pour viser la sandbox, renseigner `PISTE_OAUTH_URL` et `PISTE_API_BASE` (valeurs en commentaire dans `.env.example`) avec les identifiants d'une application sandbox. Les tests n'appellent jamais PISTE (faux serveur `httpx.MockTransport`).
+
+### Re-verifier les articles synchronises
+
+Apres un changement d'environnement PISTE (ex. sandbox → production), ou pour tout re-verifier sans attendre les 180 jours :
+
+```bash
+python scripts/resync_legifrance.py --simulation   # compare sans rien ecrire
+python scripts/resync_legifrance.py                # applique
 ```
-PISTE_OAUTH_URL=https://oauth.piste.gouv.fr/api/oauth/token
-PISTE_API_BASE=https://api.piste.gouv.fr/dila/legifrance/lf-engine-app
-```
+
+Chaque article `source_type="legifrance"` de ChromaDB est relu via l'API configuree, puis repasse dans `synchroniser_article` : `verifie`, `mis_a_jour` ou `retire`. Un article en `erreur` (API indisponible, reponse vide) reste intact et le script sort en code 1. A lancer sur chaque base (locale, deployee) qui contient des articles synchronises.
 
 ## Lancement
 
@@ -321,6 +338,6 @@ Le `SQLAlchemyDataLayer` de Chainlit est configure avec SQLite (`data/juria_app.
 - [x] Correctif : identifiants utilisateurs limites a lettres sans accent, chiffres, `_` et `-` (32 car. max), valides a la creation (`valider_username` dans `juria/auth.py`) ; le nom de collection ChromaDB est construit dans `nom_collection_utilisateur` (`juria/rag/vector_store.py`), seul point a modifier pour passer a un hash si les identifiants deviennent libres (OAuth, e-mail)
 - [x] Correctif : `_chunker_par_taille` attribuait la page 1 aux chunks situes au milieu d'une page de plus de `CHUNK_SIZE` caracteres (fausses citations) ; les pages sont desormais calculees par chevauchement d'intervalles. Les PDF non structures indexes avant ce correctif doivent etre re-indexes
 - [x] Remplacer `datetime.utcnow()` (deprecie depuis Python 3.12) par `datetime.now(timezone.utc)` dans `juria/user_docs.py`
-- [ ] Passage de la sandbox PISTE a la production
+- [x] Passage de la sandbox PISTE a la production : URLs de production par defaut, gestion des erreurs transitoires (429/5xx/timeout) et marqueur `LEGIFRANCE_INDISPONIBLE`, scripts `check_piste.py` et `resync_legifrance.py`
 - [ ] Deploiement (Railway / Render)
 - [ ] CI/CD (GitHub Actions : `ci.yml` et `deploy.yml` sont vides)
